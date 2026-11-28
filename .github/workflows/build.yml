@@ -1,0 +1,107 @@
+# whisper.cpp の whisper-server.exe を Windows x64 + Vulkan でビルドする
+# GitHub のリポジトリに .github/workflows/build.yml として置き、Actions タブから手動で実行する。
+# できた zip (Artifacts) をダウンロードすれば、手元にビルドの道具 (Build Tools / Vulkan SDK / CMake) は要らない。
+# 実行に要るのは vulkan-1.dll (AMD のドライバーに入っている) だけ。
+
+name: build whisper-server (Windows x64, Vulkan)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "whisper.cpp のタグ"
+        required: true
+        default: "v1.9.6"
+      vulkan_sdk:
+        description: "Vulkan SDK のバージョン (LunarG)"
+        required: true
+        default: "1.4.313.2"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VULKAN_VERSION: ${{ inputs.vulkan_sdk }}
+
+    steps:
+      - name: whisper.cpp のソースを取得
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ inputs.tag }}
+          path: whisper.cpp
+
+      - name: Vulkan SDK を入れる (ビルド時のシェーダー生成に使う。実行時は不要)
+        shell: pwsh
+        run: |
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          curl.exe -fL -o "$env:RUNNER_TEMP\vulkan-sdk.exe" $url
+          & "$env:RUNNER_TEMP\vulkan-sdk.exe" --accept-licenses --default-answer --confirm-command install | Out-Host
+          $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          if (-not (Test-Path "$sdk\Bin\glslc.exe")) { throw "Vulkan SDK が入っていません: $sdk" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\Bin"
+
+      - name: 構成
+        shell: pwsh
+        # GGML_NATIVE=OFF: ビルドした PC の CPU に合わせない (手元の Ryzen で動かすため)。AVX2 までにする
+        # 実行用ライブラリを exe に組み込み (MultiThreaded)、DLL を分けない (BUILD_SHARED_LIBS=OFF)
+        # GGML_OPENMP=OFF: vcomp140.dll に頼らない (ggml 自身のスレッドを使う)
+        run: |
+          cmake -S whisper.cpp -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_VULKAN=ON `
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON `
+            -DGGML_OPENMP=OFF `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DWHISPER_BUILD_TESTS=OFF `
+            -DWHISPER_SDL2=OFF
+
+      - name: ビルド
+        shell: pwsh
+        run: cmake --build build --config Release -j 4 --target whisper-server whisper-cli whisper-bench
+
+      - name: まとめる (exe・ライセンス・ビルド情報・依存 DLL の一覧・SHA256)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Get-ChildItem build -Recurse -Include whisper-server.exe, whisper-cli.exe, whisper-bench.exe, *.dll |
+            Where-Object { $_.FullName -match '\\Release\\' } |
+            Copy-Item -Destination dist
+          if (-not (Test-Path dist\whisper-server.exe)) { throw "whisper-server.exe ができていません" }
+          Copy-Item whisper.cpp\LICENSE dist\LICENSE-whisper.cpp.txt
+
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          $deps = & $dumpbin.FullName /dependents dist\whisper-server.exe | Out-String
+
+          $commit = git -C whisper.cpp rev-parse HEAD
+          $info = @(
+            "whisper.cpp tag : ${{ inputs.tag }}"
+            "whisper.cpp commit : $commit"
+            "Vulkan SDK : $env:VULKAN_VERSION"
+            "runner : $env:ImageOS $env:ImageVersion"
+            "flags : GGML_VULKAN=ON GGML_NATIVE=OFF AVX2 FMA F16C, OPENMP=OFF, static, /MT"
+            "built : $(Get-Date -Format o)"
+            ""
+            "== whisper-server.exe の依存 DLL (vulkan-1.dll と Windows の標準 DLL だけのはず) =="
+            $deps
+            "== SHA256 =="
+          )
+          $info += Get-ChildItem dist -File | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" }
+          $info | Set-Content dist\BUILD_INFO.txt -Encoding utf8
+          Get-Content dist\BUILD_INFO.txt
+
+      - name: アップロード
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-server-${{ inputs.tag }}-win-x64-vulkan
+          path: dist
+          retention-days: 30
